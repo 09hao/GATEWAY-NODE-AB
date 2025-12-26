@@ -1,0 +1,993 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+GW SX1278 (Raspberry Pi) - ALL-IN-ONE Node A + Node B (1 radio, 1 process)
+- 1 con SX1278 chi nen co 1 chuong trinh dieu khien (tranh xung dot SPI/GPIO)
+- Nhan uplink cho node="A" va node="B"
+- Verify APP CRC16-CCITT-FALSE (init 0xFFFF, poly 0x1021) tren JSON core (bo truong "crc")
+- ACK som (truoc MQTT/SQLite) de giam retry va tang hieu nang nhan
+- Nhan CMD tu MQTT cho tung node va kem vao ACK: {"ack":seq,"cmd":{...}}
+- Publish uplink len MQTT: site/{SITE}/gw/{GWID}/node/{node}/uplink
+- Ghi SQLite:
+    + Node A: readings_a, events_a (tuong thich code node A cu)
+    + Node B: readings, events   (tuong thich code node B cu)
+
+Chay:
+  sudo mkdir -p /home/pi/gw/db
+  python3 gw_ab_allinone.py
+
+Luu y:
+- KHONG chay dong thoi gateway_node_a.py va gateway_node_b.py (se tranh chap SX1278)
+- Neu Node A va Node B dung RF param KHAC nhau => KHONG the nhan dong thoi tren 1 SX1278.
+  (Truong hop do can 2 radio hoac phai chon 1 cau hinh va chap nhan mat goi node con lai.)
+"""
+
+import os, sys, time, json, signal, re, threading, sqlite3, queue
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import spidev
+import RPi.GPIO as GPIO
+import paho.mqtt.client as mqtt
+
+# ===================== TIMEZONE =====================
+LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+def now_local_str() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+# ===================== GPIO (BCM) =====================
+PIN_RST  = 22
+PIN_DIO0 = 27
+
+# ===================== SPI =====================
+SPI_BUS = 0
+SPI_DEV = 0
+SPI_HZ  = 8_000_000   # neu SPI khong on dinh, ha xuong 1_000_000 hoac 500_000
+SPI_MODE = 0
+
+# ===================== RF CONFIG (PHAI KHOP Node A & B) =====================
+FREQ_HZ       = 433_000_000
+SYNC_WORD     = 0x34
+SPREADING_SF  = 9
+BANDWIDTH_HZ  = 125000
+CODERATE_DEN  = 5      # 4/5
+PREAMBLE_SYM  = 14
+TX_POWER_DBM  = 17
+OCP_MA        = 100
+USE_PA_BOOST  = True
+
+# ===================== NODE POLICY =====================
+ALLOWED_NODES = ("A", "B")
+
+# Neu payload khong co "node" thi co the ep (chi ap dung neu ban muon)
+FORCE_NODE_IF_MISSING = False
+FORCED_NODE_VALUE     = "B"
+
+# ===================== ACK POLICY (tung node) =====================
+# Node A: thuong on voi ACK som
+ACK_CFG = {
+    "A": dict(enable=True, delay_s=0.03, repeats=1, spacing_s=0.02, full_ack=False),
+    # Node B: giam repeats/deley de tang RX. Neu miss ACK => tang delay_s len 0.12 hoac repeats=3..4
+    "B": dict(enable=True, delay_s=0.10, repeats=2, spacing_s=0.05, full_ack=False),
+}
+
+# ===================== BEHAVIOR =====================
+WATCHDOG_SEC   = 30
+PRINT_EVERY_RX = True
+PRINT_DUPLICATES = False
+LOG_PREFIX = "[GW] "
+
+# ===================== MQTT CONFIG =====================
+MQTT_ENABLE = True
+SITE = "farmA"
+GWID = "pi3b"
+MQTT_HOST = "localhost"
+MQTT_PORT = 1883
+MQTT_USER = "hhao"
+MQTT_PASS = "8888"
+
+TOP_UPLINK_FMT = f"site/{SITE}/gw/{GWID}/node/{{node}}/uplink"
+TOP_CMD_SUB    = f"site/{SITE}/gw/{GWID}/node/+/downlink/cmd"   # + = wildcard 1 level
+TOP_STATUS     = f"site/{SITE}/gw/{GWID}/status"
+TOP_EVENTS     = f"site/{SITE}/events"
+
+# ===================== SQLITE CONFIG =====================
+DB_ENABLE = True
+DB_PATH = "/home/pi/gw/db/gateway.db"
+
+# Node B schema (giu nguyen de tuong thich)
+SCHEMA_READINGS_B = """
+CREATE TABLE IF NOT EXISTS readings (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT NOT NULL,
+    ts_gw      TEXT,
+    gwid       TEXT,
+    node       TEXT,
+    ver        INTEGER,
+    "type"     TEXT,
+    seq        INTEGER,
+    node_time  TEXT,
+    soil       REAL,
+    rainpct    REAL,
+    rain       INTEGER,
+    rh         REAL,
+    t          REAL,
+    st         TEXT,
+    pump       INTEGER,
+    dht_fault  INTEGER,
+    hist       INTEGER,
+    crc        TEXT,
+    rssi       REAL,
+    snr        REAL,
+    raw        TEXT,
+    mode       TEXT
+);
+"""
+
+SCHEMA_EVENTS_B = """
+CREATE TABLE IF NOT EXISTS events (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       TEXT,
+    level    TEXT,
+    message  TEXT
+);
+"""
+
+# Node A schema + migrate (giu nguyen de tuong thich)
+SCHEMA_READINGS_A = """
+CREATE TABLE IF NOT EXISTS readings_a (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT NOT NULL,
+    ts_utc     TEXT,
+    ts_gw      TEXT,
+    gwid       TEXT,
+    node       TEXT,
+
+    ver        INTEGER,
+    type       TEXT,
+    seq        INTEGER,
+    node_time  TEXT,
+
+    dht_ok     INTEGER,
+    t100       INTEGER,
+    rh100      INTEGER,
+    temp_c     REAL,
+    hum_pct    REAL,
+
+    pzem_ok    INTEGER,
+    v100       INTEGER,
+    i100       INTEGER,
+    p10        INTEGER,
+    e_wh       INTEGER,
+    volt_v     REAL,
+    curr_a     REAL,
+    power_w    REAL,
+
+    fan        INTEGER,
+    heat       INTEGER,
+    buzz       INTEGER,
+
+    event      TEXT,
+    code       INTEGER,
+    msg        TEXT,
+
+    crc        TEXT,
+    rssi       REAL,
+    snr        REAL,
+    raw        TEXT,
+    mode       TEXT
+);
+"""
+SCHEMA_EVENTS_A = """
+CREATE TABLE IF NOT EXISTS events_a (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts       TEXT,
+    level    TEXT,
+    message  TEXT
+);
+"""
+REQUIRED_COLS_A = {
+    "ts":"TEXT","ts_utc":"TEXT","ts_gw":"TEXT","gwid":"TEXT","node":"TEXT",
+    "ver":"INTEGER","type":"TEXT","seq":"INTEGER","node_time":"TEXT",
+    "dht_ok":"INTEGER","t100":"INTEGER","rh100":"INTEGER","temp_c":"REAL","hum_pct":"REAL",
+    "pzem_ok":"INTEGER","v100":"INTEGER","i100":"INTEGER","p10":"INTEGER","e_wh":"INTEGER",
+    "volt_v":"REAL","curr_a":"REAL","power_w":"REAL",
+    "fan":"INTEGER","heat":"INTEGER","buzz":"INTEGER",
+    "event":"TEXT","code":"INTEGER","msg":"TEXT",
+    "crc":"TEXT","rssi":"REAL","snr":"REAL","raw":"TEXT",
+    "mode":"TEXT"
+}
+
+# ===================== SX127x REG =====================
+REG_FIFO                 = 0x00
+REG_OP_MODE              = 0x01
+REG_FRF_MSB              = 0x06
+REG_FRF_MID              = 0x07
+REG_FRF_LSB              = 0x08
+REG_PA_CONFIG            = 0x09
+REG_OCP                  = 0x0B
+REG_LNA                  = 0x0C
+REG_FIFO_ADDR_PTR        = 0x0D
+REG_FIFO_TX_BASE_ADDR    = 0x0E
+REG_FIFO_RX_BASE_ADDR    = 0x0F
+REG_FIFO_RX_CURRENT_ADDR = 0x10
+REG_IRQ_FLAGS            = 0x12
+REG_RX_NB_BYTES          = 0x13
+REG_PKT_SNR_VALUE        = 0x19
+REG_PKT_RSSI_VALUE       = 0x1A
+REG_MODEM_CONFIG1        = 0x1D
+REG_MODEM_CONFIG2        = 0x1E
+REG_SYMB_TIMEOUT_LSB     = 0x1F
+REG_PREAMBLE_MSB         = 0x20
+REG_PREAMBLE_LSB         = 0x21
+REG_PAYLOAD_LENGTH       = 0x22
+REG_MODEM_CONFIG3        = 0x26
+REG_DETECT_OPTIMIZE      = 0x31
+REG_DETECTION_THRESHOLD  = 0x37
+REG_SYNC_WORD            = 0x39
+REG_DIO_MAPPING1         = 0x40
+REG_VERSION              = 0x42
+REG_PA_DAC               = 0x4D
+
+MODE_LONG_RANGE_MODE = 0x80
+MODE_SLEEP   = 0x00
+MODE_STDBY   = 0x01
+MODE_TX      = 0x03
+MODE_RXCONT  = 0x05
+
+IRQ_RXDONE = 0x40
+IRQ_TXDONE = 0x08
+IRQ_CRCERR = 0x20
+
+FXOSC  = 32000000.0
+FSTEP  = FXOSC / (1 << 19)
+
+spi = spidev.SpiDev()
+
+# ===================== CRC16-CCITT-FALSE =====================
+def crc16_ccitt_false(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= (b << 8) & 0xFFFF
+        for _ in range(8):
+            if (crc & 0x8000):
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+# ===================== GPIO/SPI =====================
+def gpio_setup():
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(PIN_RST, GPIO.OUT, initial=GPIO.HIGH)
+    GPIO.setup(PIN_DIO0, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+
+def spi_setup():
+    spi.open(SPI_BUS, SPI_DEV)
+    spi.max_speed_hz = int(SPI_HZ)
+    spi.mode = int(SPI_MODE)
+
+def w(addr, val): spi.xfer2([addr | 0x80, val & 0xFF])
+def r(addr): return spi.xfer2([addr & 0x7F, 0])[1]
+def bw(addr, payload: bytes): spi.xfer2([addr | 0x80] + list(payload))
+def br(addr, n: int) -> bytes: return bytes(spi.xfer2([addr & 0x7F] + [0]*n)[1:])
+
+def reset_chip():
+    GPIO.output(PIN_RST, GPIO.LOW);  time.sleep(0.01)
+    GPIO.output(PIN_RST, GPIO.HIGH); time.sleep(0.01)
+
+def set_mode(m): w(REG_OP_MODE, MODE_LONG_RANGE_MODE | m)
+
+def set_frequency(hz):
+    frf = int(hz / FSTEP)
+    w(REG_FRF_MSB, (frf >> 16) & 0xFF)
+    w(REG_FRF_MID, (frf >> 8)  & 0xFF)
+    w(REG_FRF_LSB, frf & 0xFF)
+
+def set_tx_power(dbm, pa_boost=True):
+    if pa_boost:
+        w(REG_PA_CONFIG, 0x80 | max(0, min(15, dbm - 2)))
+        w(REG_PA_DAC, 0x87 if dbm > 17 else 0x84)
+    else:
+        w(REG_PA_CONFIG, 0x70 | max(0, min(15, dbm)))
+        w(REG_PA_DAC, 0x84)
+
+def set_ocp(ma):
+    ocp_trim = int((ma - 45)/5) if ma <= 120 else int((ma + 30)/10)
+    ocp_trim = max(0, min(27, ocp_trim))
+    w(REG_OCP, 0x20 | (ocp_trim & 0x1F))
+
+def set_lna_boost(): w(REG_LNA, 0x23)
+
+def bw_to_bits(hz):
+    table = {7800:0,10400:1,15600:2,20800:3,31250:4,41700:5,62500:6,125000:7,250000:8,500000:9}
+    return table.get(hz, 7)
+
+def set_modem(sf, bw_hz, cr_den, crc_on=True, explicit_header=True):
+    bw_bits = bw_to_bits(bw_hz)
+    cr_bits = max(1, min(4, cr_den - 4))
+    w(REG_MODEM_CONFIG1, (bw_bits << 4) | (cr_bits << 1) | (0 if explicit_header else 1))
+
+    sf_bits = max(6, min(12, sf))
+    w(REG_MODEM_CONFIG2, ((sf_bits << 4) & 0xF0) | (0x04 if crc_on else 0x00) | 0x03)
+
+    w(REG_SYMB_TIMEOUT_LSB, 0xFF)
+
+    symbol_us = (1 << sf_bits) * 1_000_000.0 / bw_hz
+    w(REG_MODEM_CONFIG3, (0x08 if symbol_us > 16000 else 0x00) | 0x04)
+
+    if sf_bits >= 11:
+        w(REG_DETECT_OPTIMIZE, 0x0B); w(REG_DETECTION_THRESHOLD, 0x0C)
+    else:
+        w(REG_DETECT_OPTIMIZE, 0x03); w(REG_DETECTION_THRESHOLD, 0x0A)
+
+def set_syncword(sw): w(REG_SYNC_WORD, sw & 0xFF)
+
+def set_preamble(nsym):
+    w(REG_PREAMBLE_MSB, (nsym >> 8) & 0xFF)
+    w(REG_PREAMBLE_LSB, nsym & 0xFF)
+
+def enter_rx_continuous():
+    w(REG_FIFO_RX_BASE_ADDR, 0x00)
+    w(REG_FIFO_ADDR_PTR, 0x00)
+    w(REG_DIO_MAPPING1, 0x00)   # DIO0 -> RxDone
+    w(REG_IRQ_FLAGS, 0xFF)
+    set_mode(MODE_RXCONT)
+    
+def read_packet():
+    # toi uu: neu DIO0 khong len => khong can doc IRQ qua SPI
+    try:
+        if GPIO.input(PIN_DIO0) == 0:
+            return None
+    except Exception:
+        pass
+
+    irq = r(REG_IRQ_FLAGS)
+    if (irq & IRQ_RXDONE) == 0:
+        return None
+
+    if (irq & IRQ_CRCERR) != 0:
+        w(REG_IRQ_FLAGS, 0xFF)
+        return b"", {"crc_phy_ok": False}
+
+    cur = r(REG_FIFO_RX_CURRENT_ADDR)
+    n   = r(REG_RX_NB_BYTES)
+    w(REG_FIFO_ADDR_PTR, cur)
+    data = br(REG_FIFO, n)
+    w(REG_IRQ_FLAGS, 0xFF)
+
+    snr_reg  = r(REG_PKT_SNR_VALUE)
+    snr_db   = (snr_reg - 256) / 4.0 if snr_reg > 127 else snr_reg / 4.0
+    rssi_dbm = -164 + r(REG_PKT_RSSI_VALUE)  # 433MHz
+
+    return data, {"crc_phy_ok": True, "rssi": rssi_dbm, "snr": snr_db}
+
+def transmit(payload: bytes, timeout_ms=2000) -> bool:
+    set_mode(MODE_STDBY)
+    w(REG_FIFO_TX_BASE_ADDR, 0x00)
+    w(REG_FIFO_ADDR_PTR, 0x00)
+    bw(REG_FIFO, payload)
+    w(REG_PAYLOAD_LENGTH, len(payload))
+    w(REG_DIO_MAPPING1, 0x40)   # DIO0 -> TxDone
+    w(REG_IRQ_FLAGS, 0xFF)
+    set_mode(MODE_TX)
+
+    t0 = time.time()
+    while True:
+        irq = r(REG_IRQ_FLAGS)
+        if (irq & IRQ_TXDONE):
+            w(REG_IRQ_FLAGS, 0xFF)
+            break
+        if (time.time() - t0) * 1000 > timeout_ms:
+            set_mode(MODE_STDBY)
+            enter_rx_continuous()
+            return False
+        time.sleep(0.001)
+
+    enter_rx_continuous()
+    return True
+
+def lora_begin() -> int:
+    reset_chip()
+    w(REG_OP_MODE, MODE_SLEEP | MODE_LONG_RANGE_MODE); time.sleep(0.01)
+    ver = r(REG_VERSION)
+
+    set_mode(MODE_SLEEP)
+    set_frequency(FREQ_HZ)
+    set_syncword(SYNC_WORD)
+    set_tx_power(TX_POWER_DBM, USE_PA_BOOST)
+    set_ocp(OCP_MA)
+    set_lna_boost()
+    set_preamble(PREAMBLE_SYM)
+    set_modem(SPREADING_SF, BANDWIDTH_HZ, CODERATE_DEN, crc_on=True, explicit_header=True)
+
+    w(REG_PAYLOAD_LENGTH, 0xFF)
+    enter_rx_continuous()
+    return ver
+    
+# ===================== JSON FAST HELPERS =====================
+CRC_RE_END = re.compile(r'^(.*),"crc":"([0-9A-Fa-f]{4})"\}\s*$')
+
+def json_core_and_crc(s: str):
+    """
+    Tra ve (core_str, rx_crc_int) neu tim thay, else (None, None)
+    core_str = JSON bo truong ,"crc":"XXXX" o cuoi va dong ngoac }
+    """
+    s = (s or "").strip()
+    m = CRC_RE_END.match(s)
+    if m:
+        core = m.group(1) + "}"
+        try:
+            rx_crc = int(m.group(2), 16)
+            return core, rx_crc
+        except Exception:
+            return None, None
+
+    key = ',"crc":"'
+    p = s.rfind(key)
+    if p < 0:
+        return None, None
+    i = p + len(key)
+    if i + 4 > len(s):
+        return None, None
+    try:
+        rx_crc = int(s[i:i+4], 16)
+    except Exception:
+        return None, None
+    core = s[:p] + "}"
+    return core, rx_crc
+
+def extract_int_field(s: str, key: str) -> int:
+    i = s.find(key)
+    if i < 0:
+        return -1
+    j = s.find(':', i)
+    if j < 0:
+        return -1
+    j += 1
+    while j < len(s) and s[j].isspace():
+        j += 1
+    sign = 1
+    if j < len(s) and s[j] == '-':
+        sign = -1; j += 1
+    val, anyd = 0, False
+    while j < len(s) and s[j].isdigit():
+        val = val * 10 + (ord(s[j]) - 48)
+        j += 1
+        anyd = True
+    return sign * val if anyd else -1
+
+def get_node_field_fast(s: str):
+    key = '"node"'
+    i = s.find(key)
+    if i < 0:
+        return None
+    j = s.find(':', i)
+    if j < 0:
+        return None
+    j += 1
+    while j < len(s) and s[j].isspace():
+        j += 1
+    if j >= len(s) or s[j] != '"':
+        return None
+    j += 1
+    k = s.find('"', j)
+    if k < 0:
+        return None
+    return s[j:k]
+
+def make_ack_min(seq: int) -> bytes:
+    return ('{"ack":%d}' % int(seq)).encode("utf-8")
+
+def make_ack_full(seq: int, rssi: float, snr: float) -> bytes:
+    ack = {"ack": int(seq), "seq": int(seq), "gw": GWID, "rssi": round(rssi,1), "snr": round(snr,1)}
+    return json.dumps(ack, separators=(',',':')).encode("utf-8")
+    
+# ===================== MQTT =====================
+pending_cmd = {}     # {"A": {...}, "B": {...}}
+pending_lock = threading.Lock()
+mqtt_lock = threading.Lock()
+
+def mqtt_publish_event(cli, level, text):
+    if not cli:
+        return
+    msg = {"level": level, "msg": text, "ts": now_local_str()}
+    try:
+        with mqtt_lock:
+            cli.publish(TOP_EVENTS, json.dumps(msg, separators=(',',':')), qos=0, retain=False)
+    except Exception:
+        pass
+
+def parse_node_from_cmd_topic(topic: str):
+    # topic: site/{SITE}/gw/{GWID}/node/{node}/downlink/cmd
+    try:
+        parts = topic.split('/')
+        # ... /node/{node}/downlink/cmd
+        i = parts.index('node')
+        return parts[i+1]
+    except Exception:
+        return None
+
+def mqtt_setup():
+    if not MQTT_ENABLE:
+        return None
+
+    # client_id KHAC de tranh bi kick neu ban lo chay script cu
+    try:
+        cli = mqtt.Client(client_id=f"gw-{GWID}-ab", clean_session=True)
+    except TypeError:
+        cli = mqtt.Client(client_id=f"gw-{GWID}-ab")
+
+    try:
+        cli.username_pw_set(MQTT_USER, MQTT_PASS)
+    except Exception:
+        pass
+
+    try:
+        cli.will_set(TOP_STATUS, json.dumps({"online": False, "ts_local": now_local_str()}), qos=1, retain=True)
+    except Exception:
+        pass
+
+    def on_connect(c, *_):
+        try:
+            c.subscribe(TOP_CMD_SUB, qos=1)
+        except Exception:
+            pass
+        try:
+            c.publish(TOP_STATUS, json.dumps({"online": True, "ts_local": now_local_str()}), qos=1, retain=True)
+        except Exception:
+            pass
+        print(LOG_PREFIX + f"MQTT connected, SUB {TOP_CMD_SUB}", flush=True)
+
+    def on_message(c, _u, msg):
+        node = parse_node_from_cmd_topic(msg.topic)
+        if node not in ALLOWED_NODES:
+            return
+        try:
+            cmd = json.loads(msg.payload.decode("utf-8", errors="ignore"))
+            if not isinstance(cmd, dict):
+                raise ValueError("cmd phai la JSON object")
+            with pending_lock:
+                pending_cmd[node] = cmd
+            print(LOG_PREFIX + f"[MQTT] queued cmd for node {node}: {cmd}", flush=True)
+            mqtt_publish_event(c, "info", f"cmd queued for node {node}")
+        except Exception as e:
+            print(LOG_PREFIX + f"[MQTT] bad cmd ({node}): {e}", flush=True)
+            mqtt_publish_event(c, "error", f"bad cmd for node {node}: {e}")
+
+    cli.on_connect = on_connect
+    cli.on_message = on_message
+
+    cli.connect(MQTT_HOST, MQTT_PORT, 60)
+    cli.loop_start()
+    return cli
+    
+def mqtt_publish_uplink(cli, node: str, data_obj: dict, rssi: float, snr: float):
+    if not cli:
+        return
+    up = {
+        "node": node,
+        "data": data_obj,
+        "rssi": round(float(rssi), 1),
+        "snr":  round(float(snr), 1),
+        "ts":   now_local_str()
+    }
+    try:
+        with mqtt_lock:
+            cli.publish(TOP_UPLINK_FMT.format(node=node), json.dumps(up, separators=(',',':')), qos=0, retain=False)
+    except Exception:
+        pass
+
+# ===================== SQLITE HELPERS =====================
+def ensure_db_dir():
+    d = os.path.dirname(DB_PATH)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+
+def table_columns(conn, table):
+    cur = conn.cursor()
+    return [r[1] for r in cur.execute(f"PRAGMA table_info({table});")]
+
+def migrate_columns_a(conn):
+    cur = conn.cursor()
+    have = set(table_columns(conn, "readings_a"))
+    added = []
+    for name, typ in REQUIRED_COLS_A.items():
+        if name not in have:
+            cur.execute(f"ALTER TABLE readings_a ADD COLUMN {name} {typ};")
+            added.append(name)
+    if added:
+        print(LOG_PREFIX + "DB(A) added columns: " + ", ".join(added), flush=True)
+    conn.commit()
+
+def qname(name):
+    return '"type"' if name == "type" else name
+
+def safe_int(x):
+    try:
+        if x is None: return None
+        return int(x)
+    except Exception:
+        return None
+
+def safe_float(x):
+    try:
+        if x is None: return None
+        return float(x)
+    except Exception:
+        return None
+
+def normalize_time_str(s: str):
+    if not s:
+        return None
+    try:
+        s2 = s.replace('T', ' ').split('.')[0].replace('Z', '').strip()
+        datetime.strptime(s2, "%Y-%m-%d %H:%M:%S")
+        return s2
+    except Exception:
+        try:
+            dt = datetime.fromisoformat(s.replace('Z', ''))
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return s.strip()
+            
+def build_reading_values_from_uplink_a(up: dict):
+    """
+    up: {"node": "A", "data": {...}, "rssi":.., "snr":.., "ts":..}
+    """
+    d = up.get("data", {}) if isinstance(up.get("data", {}), dict) else {}
+    ts_node = normalize_time_str(d.get("time"))
+    ts_gw = now_local_str()
+    ts = ts_node or up.get("ts") or ts_gw
+    ts_utc = up.get("ts_utc")  # thuong None
+
+    dht  = d.get("dht", {})  if isinstance(d.get("dht", {}), dict)  else {}
+    pzem = d.get("pzem", {}) if isinstance(d.get("pzem", {}), dict) else {}
+    io   = d.get("io", {})   if isinstance(d.get("io", {}), dict)   else {}
+
+    dht_ok  = 1 if (dht.get("ok") in (1, True)) else 0
+    pzem_ok = 1 if (pzem.get("ok") in (1, True)) else 0
+
+    t100  = safe_int(dht.get("t100"))
+    rh100 = safe_int(dht.get("rh100"))
+    v100  = safe_int(pzem.get("v100"))
+    i100  = safe_int(pzem.get("i100"))
+    p10   = safe_int(pzem.get("p10"))
+    e_wh  = safe_int(pzem.get("e_wh"))
+
+    temp_c  = (t100 / 100.0) if (dht_ok and t100 is not None) else None
+    hum_pct = (rh100 / 100.0) if (dht_ok and rh100 is not None) else None
+    volt_v  = (v100 / 100.0) if (pzem_ok and v100 is not None) else None
+    curr_a  = (i100 / 100.0) if (pzem_ok and i100 is not None) else None
+    power_w = (p10  / 10.0)  if (pzem_ok and p10  is not None) else None
+
+    V = {
+        "ts": ts,
+        "ts_utc": ts_utc,
+        "ts_gw": ts_gw,
+        "gwid": GWID,
+        "node": up.get("node", d.get("node", "A")),
+
+        "ver": safe_int(d.get("ver")),
+        "type": d.get("type"),
+        "seq": safe_int(d.get("seq")),
+        "node_time": d.get("time"),
+
+        "dht_ok": dht_ok,
+        "t100": t100,
+        "rh100": rh100,
+        "temp_c": temp_c,
+        "hum_pct": hum_pct,
+
+        "pzem_ok": pzem_ok,
+        "v100": v100,
+        "i100": i100,
+        "p10": p10,
+        "e_wh": e_wh,
+        "volt_v": volt_v,
+        "curr_a": curr_a,
+        "power_w": power_w,
+
+        "fan":  safe_int(io.get("fan")),
+        "heat": safe_int(io.get("heat")),
+        "buzz": safe_int(io.get("buzz")),
+
+        "event": d.get("event"),
+        "code":  safe_int(d.get("code")),
+        "msg":   d.get("msg"),
+
+        "crc": d.get("crc"),
+        "rssi": safe_float(up.get("rssi")),
+        "snr":  safe_float(up.get("snr")),
+        "raw":  json.dumps(up, separators=(',',':')),
+        "mode": d.get("mode")
+    }
+    return V
+    
+def db_insert_event(conn, table: str, level: str, message: str):
+    try:
+        conn.execute(f"INSERT INTO {table}(ts, level, message) VALUES(?,?,?)", (now_local_str(), level, message))
+        conn.commit()
+    except Exception:
+        pass
+
+def db_insert_reading_a(conn, values_dict: dict):
+    cols_have = set(table_columns(conn, "readings_a"))
+    cols = [c for c in REQUIRED_COLS_A.keys() if c in cols_have and c in values_dict]
+    if not cols:
+        return
+    sql = f"INSERT INTO readings_a({','.join(qname(c) for c in cols)}) VALUES({','.join('?' for _ in cols)})"
+    vals = [values_dict[c] for c in cols]
+    conn.execute(sql, vals)
+    conn.commit()
+
+def db_insert_reading_b(conn, payload_obj: dict, raw_str: str, rssi: float, snr: float):
+    ts_gw = now_local_str()
+    node_time = payload_obj.get("time")
+    ts_node = normalize_time_str(node_time)
+    ts = ts_node or ts_gw
+
+    row = {
+        "ts": ts,
+        "ts_gw": ts_gw,
+        "gwid": GWID,
+        "node": payload_obj.get("node", "B"),
+        "ver": payload_obj.get("ver"),
+        "type": payload_obj.get("type"),
+        "seq": payload_obj.get("seq"),
+        "node_time": node_time,
+        "soil": payload_obj.get("soil"),
+        "rainpct": payload_obj.get("rainpct"),
+        "rain": payload_obj.get("rain"),
+        "rh": payload_obj.get("rh"),
+        "t": payload_obj.get("t"),
+        "st": payload_obj.get("st"),
+        "pump": payload_obj.get("pump"),
+        "dht_fault": payload_obj.get("dht_fault"),
+        "hist": payload_obj.get("hist"),
+        "crc": payload_obj.get("crc"),
+        "rssi": float(rssi),
+        "snr": float(snr),
+        "raw": raw_str,
+        "mode": payload_obj.get("mode"),
+    }
+    cols = ["ts","ts_gw","gwid","node","ver","type","seq","node_time","soil","rainpct","rain","rh","t",
+            "st","pump","dht_fault","hist","crc","rssi","snr","raw","mode"]
+    qcols = ['"type"' if c == "type" else c for c in cols]
+    vals = [row.get(c) for c in cols]
+    conn.execute(f"INSERT INTO readings({','.join(qcols)}) VALUES({','.join(['?']*len(cols))})", vals)
+    conn.commit()
+    
+# ===================== ASYNC WORKER (MQTT + DB) =====================
+work_q = queue.Queue(maxsize=500)
+
+def db_worker(stop_ev: threading.Event, mq_cli):
+    conn = None
+    if DB_ENABLE:
+        ensure_db_dir()
+        # ket noi trong worker thread de an toan
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=3000;")
+        conn.execute(SCHEMA_READINGS_B)
+        conn.execute(SCHEMA_EVENTS_B)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_readings_node_ts ON readings(node, ts);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_readings_ts      ON readings(ts);")
+
+        conn.execute(SCHEMA_READINGS_A)
+        conn.execute(SCHEMA_EVENTS_A)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_readingsA_ts      ON readings_a(ts);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_readingsA_seq     ON readings_a(seq);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_readingsA_node_ts ON readings_a(node, ts);")
+        conn.commit()
+        migrate_columns_a(conn)
+        db_insert_event(conn, "events", "info", "gateway(ab) start ok")
+        db_insert_event(conn, "events_a", "info", "gateway(ab) start ok")
+
+    while not stop_ev.is_set():
+        try:
+            item = work_q.get(timeout=0.25)
+        except queue.Empty:
+            continue
+
+        try:
+            kind = item[0]
+            if kind == "uplink":
+                _, node, obj_dict, raw_str, rssi, snr = item
+                # MQTT
+                if mq_cli:
+                    mqtt_publish_uplink(mq_cli, node, obj_dict, rssi, snr)
+
+                # DB
+                if conn:
+                    if node == "A":
+                        up = {"node": "A", "data": obj_dict, "rssi": rssi, "snr": snr, "ts": now_local_str()}
+                        V = build_reading_values_from_uplink_a(up)
+                        db_insert_reading_a(conn, V)
+                    elif node == "B":
+                        db_insert_reading_b(conn, obj_dict, raw_str, rssi, snr)
+
+            elif kind == "event":
+                _, node, level, message = item
+                if mq_cli:
+                    mqtt_publish_event(mq_cli, level, message)
+                if conn:
+                    if node == "A":
+                        db_insert_event(conn, "events_a", level, message)
+                    elif node == "B":
+                        db_insert_event(conn, "events", level, message)
+                    else:
+                        db_insert_event(conn, "events", level, message)
+
+        except Exception:
+            # tranh worker chet
+            pass
+        finally:
+            try:
+                work_q.task_done()
+            except Exception:
+                pass
+
+    try:
+        if conn:
+            conn.close()
+    except Exception:
+        pass
+        
+# ===================== MAIN =====================
+def main():
+    stop_ev = threading.Event()
+
+    def tidy_exit(sig, frame):
+        print(LOG_PREFIX + f"Exit on signal {sig}", flush=True)
+        stop_ev.set()
+        try:
+            set_mode(MODE_STDBY)
+        except Exception:
+            pass
+        try:
+            spi.close()
+        except Exception:
+            pass
+        try:
+            GPIO.cleanup()
+        except Exception:
+            pass
+        # cho worker thoat nhanh
+        time.sleep(0.2)
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, tidy_exit)
+    signal.signal(signal.SIGTERM, tidy_exit)
+
+    gpio_setup()
+    spi_setup()
+    ver = lora_begin()
+    print(LOG_PREFIX + f"LoRa ready (SX127x VER=0x{ver:02X}). Listening nodes={ALLOWED_NODES}", flush=True)
+
+    mq = mqtt_setup()
+
+    worker = threading.Thread(target=db_worker, args=(stop_ev, mq), daemon=True)
+    worker.start()
+
+    last_rx_time = time.time()
+    last_seen = {n: (None, None) for n in ALLOWED_NODES}  # node -> (seq, crc)
+
+    while True:
+        pkt = read_packet()
+        if not pkt:
+            if WATCHDOG_SEC and (time.time() - last_rx_time) > WATCHDOG_SEC:
+                print(LOG_PREFIX + "Watchdog: re-init radio after inactivity", flush=True)
+                lora_begin()
+                last_rx_time = time.time()
+            time.sleep(0.0015)
+            continue
+
+        data, meta = pkt
+        last_rx_time = time.time()
+
+        if not meta.get("crc_phy_ok", False):
+            if PRINT_EVERY_RX:
+                print(LOG_PREFIX + "[RX] CRC_PHY_ERROR dropped", flush=True)
+            # event chung
+            try:
+                work_q.put_nowait(("event", "B", "warn", "CRC_PHY_ERROR dropped"))
+            except Exception:
+                pass
+            continue
+
+        try:
+            s = data.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        if not s:
+            continue
+
+        # Verify app CRC (fast)
+        core, rx_crc = json_core_and_crc(s)
+        if core is None or rx_crc is None:
+            continue
+        calc = crc16_ccitt_false(core.encode("utf-8"))
+        if calc != rx_crc:
+            continue
+
+        # Node + seq (fast)
+        node = get_node_field_fast(s)
+        if not node and FORCE_NODE_IF_MISSING:
+            node = FORCED_NODE_VALUE
+
+        if node not in ALLOWED_NODES:
+            continue
+
+        seq = extract_int_field(s, '"seq"')
+        if seq < 0:
+            continue
+
+        # dedup (van ACK de node dung retry)
+        last_seq, last_crc = last_seen.get(node, (None, None))
+        is_dup = (seq == last_seq and rx_crc == last_crc)
+
+        if (not is_dup) or PRINT_DUPLICATES:
+            if PRINT_EVERY_RX:
+                print(LOG_PREFIX + f"[RX {node}] seq={seq} RSSI={meta['rssi']:.1f}dBm SNR={meta['snr']:.1f}dB {s}", flush=True)
+                
+        # ================= ACK som =================
+        cfg = ACK_CFG.get(node, {})
+        if cfg.get("enable", True):
+            with pending_lock:
+                cmd = pending_cmd.get(node)
+
+            if cmd and isinstance(cmd, dict):
+                ack_obj = {"ack": int(seq), "cmd": cmd}
+                ack_bytes = json.dumps(ack_obj, separators=(',',':')).encode("utf-8")
+            else:
+                if cfg.get("full_ack", False):
+                    ack_bytes = make_ack_full(seq, meta["rssi"], meta["snr"])
+                else:
+                    ack_bytes = make_ack_min(seq)
+
+            delay_s   = float(cfg.get("delay_s", 0.03))
+            repeats   = int(cfg.get("repeats", 1))
+            spacing_s = float(cfg.get("spacing_s", 0.02))
+
+            if delay_s > 0:
+                time.sleep(delay_s)
+
+            ok_any = False
+            for i in range(max(1, repeats)):
+                ok_any |= transmit(ack_bytes, timeout_ms=2000)
+                if i + 1 < repeats:
+                    time.sleep(spacing_s)
+
+            # neu cmd da gui OK thi xoa (chi xoa neu chua bi cap nhat cmd moi)
+            if ok_any and cmd and isinstance(cmd, dict):
+                with pending_lock:
+                    if pending_cmd.get(node) == cmd:
+                        pending_cmd.pop(node, None)
+
+        # ================= Parse JSON + enqueue work =================
+        # Chi xu ly publish/db khi khong dup
+        if is_dup:
+            continue
+
+        try:
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                continue
+        except Exception:
+            continue
+
+        # cap nhat last_seen
+        last_seen[node] = (seq, rx_crc)
+
+        # day sang worker (MQTT + DB)
+        try:
+            work_q.put_nowait(("uplink", node, obj, s, meta["rssi"], meta["snr"]))
+        except queue.Full:
+            # neu qua tai, bo qua ghi/publish de khong lam mat ACK
+            pass
+
+if __name__ == "__main__":
+    main()
